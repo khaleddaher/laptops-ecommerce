@@ -1,0 +1,68 @@
+% ==========================================
+% SMART TF EXTRACTOR (Closed-Loop to Open-Loop)
+% ==========================================
+clc;
+
+% 1. List all the exact NAMEs of your models here as a cell array of strings:
+TF_LIST = {
+    'P2IUbase2', 'P2IUbase4', 'P2IUelbow3', 'P2IUelbow4', ...
+    'P2IUshoulder2', 'P2IUshoulder4', 'tf1eblow1', 'tf2elbow2', ...
+    'tf3shoulder1', 'tf4shoulder3', 'tf5base1', 'tf6base3'
+};
+
+disp('=============================================');
+disp('Starting Batch Extraction of Open-Loop TFs...');
+disp('=============================================');
+
+for i = 1:length(TF_LIST)
+    TARGET_MODEL = TF_LIST{i};
+    
+    % 2. Load the model safely (This prevents modifying your original data!)
+    try
+        sys_closed = evalin('base', TARGET_MODEL);
+    catch
+        warning('Model "%s" not found in workspace. Skipping...', TARGET_MODEL);
+        continue; % Skip to the next model
+    end
+    
+    % 3. Force conversion to a standard Transfer Function object
+    % This safely neutralizes idproc, idtf, and tf formats into one standard!
+    sys_tf = tf(sys_closed);
+    
+    % 4. Extract the raw polynomial arrays
+    [num, den] = tfdata(sys_tf, 'v');
+    
+    % 5. Equalize array lengths (CRITICAL for different formats)
+    max_len = max(length(num), length(den));
+    num_pad = [zeros(1, max_len - length(num)), num];
+    den_pad = [zeros(1, max_len - length(den)), den];
+    
+    % 6. Calculate Open-Loop Denominator: den_open = den - num
+    den_open = den_pad - num_pad;
+    
+    % 7. Find the leading coefficient to normalize (make highest power of s exactly 1)
+    leading_coeff = den_open(find(den_open ~= 0, 1, 'first'));
+    
+    if isempty(leading_coeff)
+        warning('Calculation error for "%s": Denominator is zero. Skipping...', TARGET_MODEL);
+        continue;
+    end
+    
+    % 8. Normalize both arrays
+    num_norm = num_pad / leading_coeff;
+    den_norm = den_open / leading_coeff;
+    
+    % 9. Build the final Open-Loop model
+    G_open_loop = tf(num_norm, den_norm);
+    
+    % 10. Dynamically save it to the workspace with a "OL_" prefix
+    new_var_name = sprintf('OL_%s', TARGET_MODEL);
+    assignin('base', new_var_name, G_open_loop);
+    
+    % Display the success message
+    fprintf('SUCCESS: Extracted "%s" -> Saved as "%s"\n', TARGET_MODEL, new_var_name);
+end
+
+disp('=============================================');
+disp('Batch Extraction Complete!');
+disp('=============================================');

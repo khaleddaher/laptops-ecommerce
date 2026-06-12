@@ -1,0 +1,32 @@
+Reading initial position...
+Reading initial position...
+Initial absolute voltage: 1.3753 V
+Relative target:  200.0 Degrees (1.8333 V)
+Absolute setpoint: 3.2086 V (sending this to ESP32)
+Mode: CLOSED LOOP | Gains: raw defaults
+Target: 200.0 Deg | Joint: WRIST
+Sending CL packet: mode=0x01 joint=3 sp=3.209 Kp=1364.3
+Running... Recording data...
+CRC failures: 0 / 502
+Warning: TF or Controller not found — skipping theory overlay. 
+> In megacodeG (line 256) 
+Packaging closed-loop data...
+--- SUCCESS ---
+Closed-loop data saved to workspace as "Data_CL_200_Deg".
+ 
+====================================
+     TERGANE DIAGNOSTIC SUMMARY     
+====================================
+Joint Tested    : WRIST
+Plant Model (TF): NONE LOADED
+Target          : 200.0 Degrees
+PID Gains       : Kp=1364.271 | Ki=0.000 | Kd=0.000
+Final Position  : -0.2 Degrees
+Steady Error    : 200.15 Degrees
+Max Overshoot   : 0.00 Degrees
+Peak Voltage Effort : 15.00 V
+Steady State Effort : 15.00 V (Holding effort)
+CRC Failures    : 0
+====================================
+ 
+>> 

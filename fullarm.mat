@@ -1,0 +1,316 @@
+% --- TERGANE: FULL ARM ORCHESTRATOR v6 ---
+% Moves Base, Shoulder, Elbow, and Wrist simultaneously.
+% Features: Waypoint system with Reference-First logic.
+% Protocol: Uses the unified 32-byte single-joint packets (mode 0x01).
+clc; delete(serialportfind); close all;
+
+% ==========================================
+% 1. WAYPOINT DEFINITIONS (Degrees)
+% ==========================================
+% Each vector = [Base, Shoulder, Elbow, Wrist] in DEGREES
+% Fill in your measured angles here:
+pt_reference = [240.82, 243.68, 295.05, 186.86];   % Home / Reference position (degrees)
+pt_target_A  = [153.22, 243.87, 297.77, 187.78];   % Target A (degrees)
+pt_target_B  = [222.63, 243.72, 328.03, 194.17];   % Target B (degrees)
+
+% ── SELECT WHICH TARGET TO GO TO ──
+% Change this to 'A' or 'B' to command the arm.
+ACTIVE_TARGET = 'A';   % 'A' or 'B'
+
+% ── TIMING ──
+MOVE_TIME_SEC = 3;     % Time allowed for each move segment
+SETTLE_SEC    = 0.5;   % Extra settle time at reference before continuing
+
+% ==========================================
+% 2. JOINT PARAMETERS (Per-Joint Config)
+% ==========================================
+% [KP, KI, KD, N, FF_STICTION, DEADBAND_V, DIR, NUM, DEN]
+joint_names    = {'BASE', 'SHOULDER', 'ELBOW', 'WRIST'};
+SENSOR_INDEXES = [1, 2, 3, 4];
+MOTOR_INDEXES  = [1, 2, 3, 4];
+DIR_arr        = [1, -1, -1, 1];
+
+KP_arr = [106.8,  56.76,  177.4,  87.31];
+KI_arr = [11.63,  16.49,  30,     8.258];
+KD_arr = [0,      0,      0,      0    ];
+N_arr  = [100,    285.707, 457.13, 5.947];
+FF_arr = [0,      0,      0,      0    ];
+DB_arr = [0,      0,      0,      0    ];
+
+NUM_cell = {[142.9], [5.353], [185.2], [645.4]};
+DEN_cell = {[1, 130.8, 2351, 0], [1, 16.84, 101.3, 26.23], ...
+            [1, 157.3, 3145, 180.4], [1, 480.3, 1.013e04, 0]};
+
+% ==========================================
+% 3. HARDWARE INITIALIZATION
+% ==========================================
+esp32 = serialport("COM8", 500000);
+esp32.Timeout = 0.05;
+flush(esp32);
+
+fprintf('Reading initial positions...\n');
+rxBuf = uint8([]);
+initial_abs_volts = NaN(1,4);
+
+t_sync = tic;
+while toc(t_sync) < 1.0
+  n = esp32.NumBytesAvailable;
+  if n > 0
+    rxBuf = [rxBuf, read(esp32, n, 'uint8')];
+  end
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+
+    payload = rxBuf(2:29);
+    crcByte = rxBuf(30);
+    if calcCRC8(payload) == crcByte
+      voltages = typecast(uint8(payload(1:16)), 'single');
+      initial_abs_volts = double(voltages(1:4));
+    end
+    rxBuf = rxBuf(31:end);
+  end
+  pause(0.005);
+end
+
+if any(isnan(initial_abs_volts))
+  error('Could not read initial position from ESP32. Check connection.');
+end
+
+fprintf('Initial voltages: [%.4f, %.4f, %.4f, %.4f] V\n', initial_abs_volts);
+
+% ==========================================
+% 4. CONVERT WAYPOINTS TO ABSOLUTE VOLTAGES
+% ==========================================
+% Points from record_points.m are ABSOLUTE sensor degrees.
+% Convert directly to volts: V = Deg * (3.3 / 360)
+% NO DIR multiplication — ESP32 PID handles direction internally.
+% NO adding to initial position — these ARE the absolute targets.
+abs_setpoints_ref = pt_reference * (3.3 / 360.0);
+abs_setpoints_A   = pt_target_A  * (3.3 / 360.0);
+abs_setpoints_B   = pt_target_B  * (3.3 / 360.0);
+
+% Select the active target
+if strcmpi(ACTIVE_TARGET, 'A')
+  abs_setpoints_final = abs_setpoints_A;
+  fprintf('Active Target: A -> [%.1f, %.1f, %.1f, %.1f] Degrees\n', pt_target_A);
+elseif strcmpi(ACTIVE_TARGET, 'B')
+  abs_setpoints_final = abs_setpoints_B;
+  fprintf('Active Target: B -> [%.1f, %.1f, %.1f, %.1f] Degrees\n', pt_target_B);
+else
+  error('ACTIVE_TARGET must be ''A'' or ''B''.');
+end
+
+fprintf('\n--- MOTION PLAN ---\n');
+fprintf('Segment 1: Current -> Reference  (%.1f s)\n', MOVE_TIME_SEC);
+fprintf('  Ref setpoints (V): [%.4f, %.4f, %.4f, %.4f]\n', abs_setpoints_ref);
+fprintf('Segment 2: Reference -> Target %s (%.1f s)\n', ACTIVE_TARGET, MOVE_TIME_SEC);
+fprintf('  Tgt setpoints (V): [%.4f, %.4f, %.4f, %.4f]\n', abs_setpoints_final);
+
+% ==========================================
+% 5. HELPER: BUILD & SEND 4 JOINT PACKETS
+% ==========================================
+% Sends one 32-byte packet per joint (mode 0x01)
+% Protocol: [0xAA][0x01][joint_idx][F32 sp][F32 kp][F32 ki][F32 kd][F32 ff][F32 db][F32 N][CRC]
+
+% ── Prepare data recording ────────────────────────────────────────────────────
+timeData   = [];
+posData    = [];   % 4 x N matrix (one row per joint)
+effortData = [];   % 4 x N matrix
+crcFails   = 0;
+rxBuf      = uint8([]);
+
+% ==========================================
+% 6. EXECUTE SEGMENT 1: CURRENT -> REFERENCE
+% ==========================================
+fprintf('\n--- SEGMENT 1: Moving to REFERENCE ---\n');
+sendAllJoints(esp32, abs_setpoints_ref, KP_arr, KI_arr, KD_arr, ...
+              FF_arr, DB_arr, N_arr, SENSOR_INDEXES);
+
+startTime = tic;
+while toc(startTime) < MOVE_TIME_SEC
+  [timeData, posData, effortData, rxBuf, crcFails] = ...
+    readSensorData(esp32, rxBuf, timeData, posData, effortData, crcFails);
+
+  % Resend gains periodically
+  if ~isempty(timeData) && mod(size(posData,2), 50) == 0
+    sendAllJoints(esp32, abs_setpoints_ref, KP_arr, KI_arr, KD_arr, ...
+                  FF_arr, DB_arr, N_arr, SENSOR_INDEXES);
+  end
+  pause(0.001);
+end
+
+fprintf('Segment 1 complete. Settling for %.1f s...\n', SETTLE_SEC);
+t_settle = tic;
+while toc(t_settle) < SETTLE_SEC
+  [timeData, posData, effortData, rxBuf, crcFails] = ...
+    readSensorData(esp32, rxBuf, timeData, posData, effortData, crcFails);
+  pause(0.001);
+end
+
+% ==========================================
+% 7. EXECUTE SEGMENT 2: REFERENCE -> TARGET
+% ==========================================
+fprintf('--- SEGMENT 2: Moving to TARGET %s ---\n', ACTIVE_TARGET);
+sendAllJoints(esp32, abs_setpoints_final, KP_arr, KI_arr, KD_arr, ...
+              FF_arr, DB_arr, N_arr, SENSOR_INDEXES);
+
+startTime = tic;
+while toc(startTime) < MOVE_TIME_SEC
+  [timeData, posData, effortData, rxBuf, crcFails] = ...
+    readSensorData(esp32, rxBuf, timeData, posData, effortData, crcFails);
+
+  % Resend gains periodically
+  if ~isempty(timeData) && mod(size(posData,2), 50) == 0
+    sendAllJoints(esp32, abs_setpoints_final, KP_arr, KI_arr, KD_arr, ...
+                  FF_arr, DB_arr, N_arr, SENSOR_INDEXES);
+  end
+  pause(0.001);
+end
+
+% ==========================================
+% 8. STOP ALL JOINTS
+% ==========================================
+fprintf('Stopping all joints...\n');
+for j = 0:3
+  sp_zero = typecast(single(0), 'uint8');
+  kp_zero = typecast(single(0), 'uint8');
+  payload = [uint8(1), uint8(j), sp_zero, kp_zero, kp_zero, kp_zero, kp_zero, kp_zero, zeros(1, 2, 'uint8')];
+  stop_pkt = [uint8(170), payload, calcCRC8(payload)];
+  write(esp32, stop_pkt, 'uint8');
+end
+delete(esp32);
+
+fprintf('CRC failures: %d / %d\n', crcFails, size(posData,2) + crcFails);
+
+% Zero hardware timeline
+if ~isempty(timeData)
+  timeData = timeData - timeData(1);
+end
+
+% ==========================================
+% 9. MULTI-JOINT PLOTTING
+% ==========================================
+% Mark the segment boundary time
+seg1_total_time = MOVE_TIME_SEC + SETTLE_SEC;
+
+figure('Name', 'TERGANE FULL ARM | Waypoint Motion', 'Color', 'w', 'WindowState', 'maximized');
+
+for i = 1:4
+  subplot(2, 2, i);
+  hold on; grid on;
+
+  % Convert absolute voltages to degrees
+  hw_deg = posData(i, :) * (360.0 / 3.3);
+
+  % Reference target line
+  yline(pt_reference(i), 'g--', 'LineWidth', 1.5, 'DisplayName', 'Reference');
+
+  % Final target line
+  if strcmpi(ACTIVE_TARGET, 'A')
+    final_deg = pt_target_A(i);
+  else
+    final_deg = pt_target_B(i);
+  end
+  yline(final_deg, 'k-', 'LineWidth', 1.5, 'DisplayName', 'Target');
+
+  % Segment boundary
+  xline(seg1_total_time, 'm:', 'LineWidth', 1.5, 'DisplayName', 'Seg Boundary');
+
+  % Hardware response
+  plot(timeData, hw_deg, 'r-', 'LineWidth', 2, 'DisplayName', 'Hardware');
+
+  title(sprintf('[%s] Kp=%.1f Ki=%.1f Kd=%.1f', ...
+    joint_names{i}, KP_arr(i), KI_arr(i), KD_arr(i)));
+  ylabel('Position (Degrees)');
+  xlabel('Time (s)');
+  legend('Location', 'southeast');
+
+  % Auto Y-limits
+  all_targets = [pt_reference(i), final_deg, 0];
+  y_lo = min(all_targets) - 5;
+  y_hi = max(all_targets) + 5;
+  ylim([y_lo, y_hi]);
+  hold off;
+end
+
+sgtitle(sprintf('TERGANE Full Arm | Ref -> Target %s | %.1fs + %.1fs', ...
+  ACTIVE_TARGET, MOVE_TIME_SEC, MOVE_TIME_SEC), 'FontWeight', 'bold');
+
+disp('--- DONE ---');
+
+% ==========================================
+% LOCAL FUNCTIONS
+% ==========================================
+
+% ── Send closed-loop command to all 4 joints ─────────────────────────────────
+function sendAllJoints(esp32, abs_sp, KP, KI, KD, FF, DB, N, SENSOR_IDX)
+  for j = 1:4
+    joint_idx = uint8(SENSOR_IDX(j) - 1);  % 0-indexed for ESP32
+    sp_byte = typecast(single(abs_sp(j)), 'uint8');
+    kp_byte = typecast(single(KP(j)), 'uint8');
+    ki_byte = typecast(single(KI(j)), 'uint8');
+    kd_byte = typecast(single(KD(j)), 'uint8');
+    ff_byte = typecast(single(FF(j)), 'uint8');
+    db_byte = typecast(single(DB(j)), 'uint8');
+    n_byte  = typecast(single(N(j)),  'uint8');
+
+    payload = [uint8(1), joint_idx, sp_byte, kp_byte, ki_byte, kd_byte, ff_byte, db_byte, n_byte];
+    pkt = [uint8(170), payload, calcCRC8(payload)];
+    write(esp32, pkt, 'uint8');
+  end
+end
+
+% ── Read and parse 30-byte sensor packets ─────────────────────────────────────
+function [timeData, posData, effortData, rxBuf, crcFails] = ...
+    readSensorData(esp32, rxBuf, timeData, posData, effortData, crcFails)
+
+  n = esp32.NumBytesAvailable;
+  if n > 0
+    rxBuf = [rxBuf, read(esp32, n, 'uint8')];
+  end
+
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+
+    payload = rxBuf(2:29);
+    crcByte = rxBuf(30);
+
+    if calcCRC8(payload) == crcByte
+      voltages  = typecast(uint8(payload(1:16)), 'single');
+      raw_micros = typecast(uint8(payload(17:20)), 'uint32');
+      pwms      = typecast(uint8(payload(21:28)), 'int16');
+
+      hardwareTime = double(raw_micros) / 1e6;
+      abs_volts    = double(voltages(1:4));  % Store ABSOLUTE voltages
+      joint_pwms   = double(pwms(1:4));
+
+      timeData   = [timeData, hardwareTime];
+      posData    = [posData, abs_volts'];           % 4xN (absolute volts)
+      effortData = [effortData, joint_pwms'];     % 4xN
+    else
+      crcFails = crcFails + 1;
+    end
+    rxBuf = rxBuf(31:end);
+  end
+end
+
+% ── CRC8 ──────────────────────────────────────────────────────────────────────
+function crc = calcCRC8(data)
+  crc = uint8(0);
+  for i = 1:numel(data)
+    crc = bitxor(crc, uint8(data(i)));
+    for j = 1:8
+      if bitand(crc, uint8(0x80))
+        crc = bitxor(bitshift(crc, 1), uint8(0x07));
+      else
+        crc = bitshift(crc, 1);
+      end
+    end
+  end
+end

@@ -1,0 +1,202 @@
+% --- TERGANE: SYSID DATA COLLECTION (DATA MODE) ---
+clc; delete(serialportfind);
+
+% ==========================================
+% USER CONTROLS
+% ==========================================
+TARGET_JOINT = 'shoulder';         % 'base' 'shoulder' 'elbow' 'wrist' 'grip'
+RUN_TIME_SEC = 3;
+BASE_PWM     = -100;
+% ==========================================
+
+% Joint routing
+switch lower(TARGET_JOINT)
+  case 'base',     SENSOR_INDEX = 1; MOTOR_INDEX = 1;
+  case 'shoulder', SENSOR_INDEX = 2; MOTOR_INDEX = 2;
+  case 'elbow',    SENSOR_INDEX = 3; MOTOR_INDEX = 3;
+  case 'wrist',    SENSOR_INDEX = 4; MOTOR_INDEX = 4;
+  case 'grip',     SENSOR_INDEX = 1; MOTOR_INDEX = 5;
+  otherwise, error('Unknown joint.');
+end
+
+% Serial setup
+esp32 = serialport("COM8", 500000);
+esp32.Timeout = 0.05;
+flush(esp32);
+
+% ── BEFORE sending any command, read current absolute position ────────────────
+fprintf('Reading initial position...\n');
+flush(esp32);
+rxBuf = uint8([]);
+initial_abs_rad = NaN;
+
+% Wait for first valid packet to get current absolute angle
+t_init = tic;
+t_sync = tic;
+while toc(t_sync) < 0.5
+  n = esp32.NumBytesAvailable;
+  if esp32.NumBytesAvailable > 0
+    rxBuf = [rxBuf, read(esp32, esp32.NumBytesAvailable, 'uint8')];
+  end
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+    payload = rxBuf(2:29);
+    crcByte = rxBuf(30);
+    if calcCRC8(payload) == crcByte
+      voltages = typecast(uint8(payload(1:16)), 'single');
+      initial_abs_volts = double(voltages(SENSOR_INDEX));  % absolute volts from ESP32
+    end
+    rxBuf = rxBuf(31:end);
+  end
+  pause(0.005);
+end
+
+if isnan(initial_abs_volts)
+  error('Could not read initial position from ESP32. Check connection.');
+end
+
+fprintf('Initial absolute voltage: %.4f V\n', initial_abs_volts);
+
+fprintf('Mode: DATA COLLECTION (DYNAMIC SEQUENCE) | Base PWM: %d | Joint: %s\n', BASE_PWM, upper(TARGET_JOINT));
+
+% CRC8
+function crc = calcCRC8(data)
+  crc = uint8(0);
+  for i = 1:numel(data)
+    crc = bitxor(crc, uint8(data(i)));
+    for j = 1:8
+      if bitand(crc, uint8(0x80))
+        crc = bitxor(bitshift(crc, 1), uint8(0x07));
+      else
+        crc = bitshift(crc, 1);
+      end
+    end
+  end
+end
+
+% We will send the command dynamically inside the loop instead of just once.
+last_send_time = -1;
+
+disp('Running... Recording data...');
+
+% ── Recording loop ────────────────────────────────────────────────────────────
+timeData = []; posData = []; effortData = [];
+crcFails = 0;
+rxBuf    = uint8([]);
+startTime = tic;
+initial_pos = NaN;
+
+while toc(startTime) < RUN_TIME_SEC
+  elapsed = toc(startTime);
+
+  % ── DYNAMIC SEQUENCE GENERATOR ──────────────────────────────────────────────
+  % This creates a rich signal for SysID: Forward, Reverse, Stop, Fast Forward, Fast Reverse
+  current_pwm = 0;
+  if elapsed < 0.5
+      current_pwm = BASE_PWM;
+  elseif elapsed < 1.0
+      current_pwm = -BASE_PWM;
+  elseif elapsed < 1.5
+      current_pwm = 0;
+  elseif elapsed < 2.0
+      current_pwm = BASE_PWM * 1.5;
+  elseif elapsed < 2.5
+      current_pwm = -BASE_PWM * 1.5;
+  else
+      current_pwm = 0;
+  end
+
+  % Send updated command every ~10ms
+  if (elapsed - last_send_time) >= 0.010
+      speeds = int16([0,0,0,0,0]);
+      speeds(MOTOR_INDEX) = int16(current_pwm);
+      speed_bytes = typecast(int16([speeds(5), speeds(4), speeds(3), speeds(2), speeds(1)]), 'uint8');
+      payload = [uint8(0), speed_bytes, zeros(1, 19, 'uint8')];
+      pkt = [uint8(170), payload, calcCRC8(payload)];
+      write(esp32, pkt, 'uint8');
+      last_send_time = elapsed;
+  end
+
+  % Drain serial into rolling buffer
+  n = esp32.NumBytesAvailable;
+  if n > 0
+    rxBuf = [rxBuf, read(esp32, n, 'uint8')];
+  end
+
+  % Parse all complete 30-byte packets
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+
+    payload = rxBuf(2:29);
+    crcByte = rxBuf(30);
+
+    if calcCRC8(payload) == crcByte
+      voltages = typecast(uint8(payload(1:16)), 'single');  
+      raw_micros = typecast(uint8(payload(17:20)), 'uint32');
+      pwms = typecast(uint8(payload(21:28)), 'int16'); 
+      
+      hardwareTime = double(raw_micros) / 1e6;
+      current_pos = double(voltages(SENSOR_INDEX));
+      current_pwm = double(pwms(SENSOR_INDEX)); 
+
+      if isnan(initial_pos), initial_pos = current_pos; end
+      zeroed_pos = current_pos - initial_abs_volts; 
+
+      timeData = [timeData, hardwareTime];
+      posData  = [posData,  zeroed_pos];
+      effortData = [effortData, current_pwm]; 
+    else
+      crcFails = crcFails + 1;
+    end
+    rxBuf = rxBuf(31:end); 
+  end
+
+  pause(0.001);
+end
+
+% Stop
+speed_bytes = typecast(int16([0,0,0,0,0]),'uint8');
+payload = [uint8(0), speed_bytes, zeros(1, 19, 'uint8')];
+stop_pkt = [uint8(170), payload, calcCRC8(payload)];
+write(esp32, stop_pkt, 'uint8');
+delete(esp32);
+
+fprintf('CRC failures: %d / %d\n', crcFails, length(posData)+crcFails);
+
+% Zero hardware timeline
+if ~isempty(timeData)
+  timeData = timeData - timeData(1);
+end
+
+% ── Plots ─────────────────────────────────────────────────────────────────────
+fig_name = sprintf('TERGANE | %s | DATA MODE', upper(TARGET_JOINT));
+figure('Name', fig_name, 'Color', 'w', 'WindowState', 'maximized');
+
+plot(timeData, posData, 'b-o', 'LineWidth', 2, 'MarkerSize', 3);
+grid on;
+title(sprintf('RAW DATA — %s | %d samples | range: %.3f → %.3f V', ...
+  upper(TARGET_JOINT), length(posData), min(posData), max(posData)));
+xlabel('Time (s)'); ylabel('Joint Voltage (V)'); 
+hold on;
+yline(min(posData),'r--',sprintf('MIN=%.3f',min(posData)),'LineWidth',1.5);
+yline(max(posData),'g--',sprintf('MAX=%.3f',max(posData)),'LineWidth',1.5);
+hold off;
+
+% SysID export
+u_id = effortData(:) * (15.0 / 255.0); 
+y_id = posData(:) - posData(1);
+dt_avg = mean(diff(timeData));
+tempData = iddata(y_id, u_id, dt_avg);
+tempData.InputName = 'Motor Voltage'; tempData.InputUnit = 'V';
+tempData.OutputName = 'Joint Voltage';  tempData.OutputUnit = 'V';
+
+% Dynamically name the variable (e.g., 'wristdata')
+var_name = sprintf('%sdata', lower(TARGET_JOINT));
+assignin('base', var_name, tempData);
+fprintf('SysID data exported as "%s".\n', var_name);

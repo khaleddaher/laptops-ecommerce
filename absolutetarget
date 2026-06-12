@@ -1,0 +1,386 @@
+% --- TERGANE: CLOSED LOOP CONTROLLER (ABSOLUTETARGET MODE) ---
+clc; delete(serialportfind);
+
+% ==========================================
+% USER CONTROLS
+% ==========================================
+TARGET_JOINT = 'wrist';         % 'base' 'shoulder' 'elbow' 'wrist' 'grip'
+RUN_TIME_SEC = 4;
+
+% CLOSEDLOOP mode settings
+TARGET_VOLTAGE  =  1.5 ; % THIS IS NOW AN ABSOLUTE TARGET
+CONTROLLER_NAME = 'C_4';       % 'raw' or name of PID object in workspace
+TF_NAME         = 'OL_33';    % transfer function in workspace (for theory plot)
+RAW_KP = 1.0;
+RAW_KI = 1.0;
+RAW_KD = 1.0;
+KKp = 1;
+KKi = 1;
+KKd = 0;
+% ==========================================
+
+% Joint routing
+switch lower(TARGET_JOINT)
+  case 'base',     SENSOR_INDEX = 1; MOTOR_INDEX = 1;
+  case 'shoulder', SENSOR_INDEX = 2; MOTOR_INDEX = 2;
+  case 'elbow',    SENSOR_INDEX = 3; MOTOR_INDEX = 3;
+  case 'wrist',    SENSOR_INDEX = 4; MOTOR_INDEX = 4;
+  case 'grip',     SENSOR_INDEX = 1; MOTOR_INDEX = 5;
+  otherwise, error('Unknown joint.');
+end
+
+% Serial setup
+esp32 = serialport("COM8", 500000);
+esp32.Timeout = 0.05;
+flush(esp32);
+
+% ── BEFORE sending any command, read current absolute position ────────────────
+fprintf('Reading initial position...\n');
+flush(esp32);
+rxBuf = uint8([]);
+initial_abs_rad = NaN;
+
+% Wait for first valid packet to get current absolute angle
+t_init = tic;
+while toc(t_sync) < 0.5
+  if esp32.NumBytesAvailable > 0
+    rxBuf = [rxBuf, read(esp32, esp32.NumBytesAvailable, 'uint8')];
+  end
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+    
+    payload = rxBuf(2:29);
+    crcByte = rxBuf(30);
+    if calcCRC8(payload) == crcByte
+      voltages = typecast(uint8(payload(1:16)), 'single');
+      initial_abs_volts = double(voltages(SENSOR_INDEX));  % absolute volts from ESP32
+    end
+    rxBuf = rxBuf(31:end);
+  end
+end
+
+if isnan(initial_abs_volts)
+  error('Could not read initial position from ESP32. Check connection.');
+end
+
+fprintf('Initial absolute voltage: %.4f V\n', initial_abs_volts);
+
+% ── Target directly determines absolute setpoint ────────────
+ABSOLUTE_SETPOINT = TARGET_VOLTAGE;
+fprintf('Absolute target:  %.4f V\n', TARGET_VOLTAGE);
+fprintf('Sending absolute setpoint: %.4f V to ESP32\n', ABSOLUTE_SETPOINT);
+
+
+% Load PID gains
+if strcmpi(CONTROLLER_NAME, 'raw')
+  Kp = RAW_KP*KKp; Ki = RAW_KI*KKi; Kd = RAW_KD*KKd;
+  fprintf('Mode: CLOSED LOOP | Gains: raw defaults\n');
+else
+  C = evalin('base', CONTROLLER_NAME);
+  Kp = C.Kp*KKp; Ki = C.Ki*KKi; Kd = C.Kd*KKd;
+  fprintf('Mode: CLOSED LOOP | Gains from "%s"\n', CONTROLLER_NAME);
+end
+fprintf('Target: %.3f V | Joint: %s\n', TARGET_VOLTAGE, upper(TARGET_JOINT));
+
+% CRC8
+function crc = calcCRC8(data)
+  crc = uint8(0);
+  for i = 1:numel(data)
+    crc = bitxor(crc, uint8(data(i)));
+    for j = 1:8
+      if bitand(crc, uint8(0x80))
+        crc = bitxor(bitshift(crc, 1), uint8(0x07));
+      else
+        crc = bitshift(crc, 1);
+      end
+    end
+  end
+end
+
+% Send initial command
+% CLOSEDLOOP: [0xAA][0x01][uint8 joint_idx][F32 sp][F32 kp][F32 ki][F32 kd][pad 10][CRC] -> 30 bytes
+sp_byte = typecast(single(ABSOLUTE_SETPOINT), 'uint8');
+kp_byte = typecast(single(Kp), 'uint8');
+ki_byte = typecast(single(Ki), 'uint8');
+kd_byte = typecast(single(Kd), 'uint8');
+joint_idx = uint8(SENSOR_INDEX - 1); % 0-indexed for ESP32
+payload = [uint8(1), joint_idx, sp_byte, kp_byte, ki_byte, kd_byte, zeros(1, 12, 'uint8')];
+pkt = [uint8(170), payload, calcCRC8(payload)];
+write(esp32, pkt, 'uint8');
+% Debug: print exactly what we're sending
+fprintf('Sending CL packet: mode=0x01 joint=%d sp=%.3f Kp=%.1f\n', ...
+  joint_idx, ABSOLUTE_SETPOINT, Kp);
+
+disp('Running... Recording data...');
+
+% ── Recording loop ────────────────────────────────────────────────────────────
+timeData = []; posData = []; effortData = []; 
+crcFails = 0;
+rxBuf    = uint8([]);
+startTime = tic;
+initial_pos = NaN;
+
+while toc(startTime) < RUN_TIME_SEC
+
+  % Drain serial into rolling buffer
+  n = esp32.NumBytesAvailable;
+  if n > 0
+    rxBuf = [rxBuf, read(esp32, n, 'uint8')];
+  end
+
+  % Parse all complete 30-byte packets (UPDATED FOR PWM)
+  while numel(rxBuf) >= 30
+    idx = find(rxBuf == 0xBB, 1);
+    if isempty(idx), rxBuf = uint8([]); break; end
+    if idx > 1, rxBuf = rxBuf(idx:end); end
+    if numel(rxBuf) < 30, break; end
+
+    payload = rxBuf(2:29); % Now 28 bytes long
+    crcByte = rxBuf(30);
+
+    if calcCRC8(payload) == crcByte
+      voltages = typecast(uint8(payload(1:16)), 'single');  
+      raw_micros = typecast(uint8(payload(17:20)), 'uint32');
+      pwms = typecast(uint8(payload(21:28)), 'int16'); % <-- Extract PWMs
+      
+      hardwareTime = double(raw_micros) / 1e6;
+      current_pos = double(voltages(SENSOR_INDEX));
+      current_pwm = double(pwms(SENSOR_INDEX)); % <-- Get specific joint PWM
+
+      if isnan(initial_pos), initial_pos = current_pos; end
+      abs_pos = current_pos; % NOW WE USE ABSOLUTE POSITION METRIC
+
+      timeData = [timeData, hardwareTime];
+      posData  = [posData,  abs_pos];
+      effortData = [effortData, current_pwm]; % <-- Store real hardware PWM
+
+      % Resend gains every loop in case of packet loss
+      if mod(length(timeData), 20) == 0  
+        write(esp32, pkt, 'uint8');
+      end
+
+    else
+      crcFails = crcFails + 1;
+    end
+    rxBuf = rxBuf(31:end); % Advance past the 30-byte packet
+  end
+
+  pause(0.001);
+end
+
+% Stop
+sp_zero = typecast(single(0), 'uint8');
+kp_zero = typecast(single(0), 'uint8');
+joint_idx = uint8(SENSOR_INDEX - 1);
+payload = [uint8(1), joint_idx, sp_zero, kp_zero, kp_zero, kp_zero, zeros(1, 12, 'uint8')];
+stop_pkt = [uint8(170), payload, calcCRC8(payload)];
+write(esp32, stop_pkt, 'uint8');
+delete(esp32);
+
+fprintf('CRC failures: %d / %d\n', crcFails, length(posData)+crcFails);
+
+% Zero hardware timeline
+if ~isempty(timeData)
+  timeData = timeData - timeData(1);
+end
+
+% ── Plots ─────────────────────────────────────────────────────────────────────
+fig_name = sprintf('TERGANE | %s | ABSOLUTETARGET | Tgt: %.2f V | TF: %s', upper(TARGET_JOINT), TARGET_VOLTAGE, TF_NAME);
+
+figure('Name', fig_name, 'Color', 'w', 'WindowState', 'maximized');
+
+    % --- NEW: Calculate both Position AND Control Effort Theory ---
+    try
+      sys_tf = evalin('base', TF_NAME);
+      if strcmpi(CONTROLLER_NAME, 'raw')
+        C_theory = pid(Kp, Ki, Kd);
+      else
+        C_raw = evalin('base', CONTROLLER_NAME);
+        C = pid(C_raw);
+        C_theory = pid(C.Kp * KKp, C.Ki * KKi, C.Kd * KKd);
+      end
+      
+      % 1. Theoretical Position
+      sys_closed = feedback(C_theory * sys_tf, 1);
+      [y_th, t_th] = step(sys_closed, RUN_TIME_SEC);
+
+      % Scale theoretical plot shift by the delta offset from initial position
+      delta_target = TARGET_VOLTAGE - initial_abs_volts;
+      y_th_abs = initial_abs_volts + y_th * delta_target;
+      
+      % 2. Theoretical Control Effort (PWM) 
+      % Formula: U = C / (1 + C*G)
+      sys_effort = feedback(C_theory, sys_tf);
+      [u_th, ~] = step(sys_effort * delta_target, t_th); 
+      
+      has_tf = true;
+    catch
+      has_tf = false;
+      warning('TF or Controller not found — skipping theory overlay.');
+    end
+
+  subplot(3,1,1); % PLOT 1: Position
+  hold on; grid on;
+  plot([0 timeData(end)],[TARGET_VOLTAGE TARGET_VOLTAGE],'k-','LineWidth',1.5,'DisplayName','Target');
+  if has_tf
+    plot(t_th, y_th_abs,'b--','LineWidth',2,'DisplayName','Theory');
+  end
+  plot(timeData, posData,'r-','LineWidth',2.5,'DisplayName','Hardware');
+  
+  if has_tf
+      tf_display = TF_NAME;
+  else
+      tf_display = 'NONE';
+  end
+  title(sprintf('[%s] Absolute Loop | Target: %.2f V | TF: %s | Kp=%.3f Ki=%.3f Kd=%.3f', ...
+    upper(TARGET_JOINT), TARGET_VOLTAGE, tf_display, Kp, Ki, Kd), 'Interpreter', 'none');
+
+  ylabel('Joint Voltage (V)'); legend('Location','southeast');
+  % Adjust Y-limits to elegantly capture interval covering initial and target
+  lower_bound = min(TARGET_VOLTAGE, initial_abs_volts) - 0.2;
+  upper_bound = max(TARGET_VOLTAGE, initial_abs_volts) + 0.2;
+  ylim([lower_bound, upper_bound]);
+
+
+  % --- UPDATED PLOT 2: SMOOTH VELOCITY ---
+  subplot(3,1,2); 
+  hold on; grid on;
+  vel_hw = zeros(size(posData));
+  if length(timeData) > 1
+      vel_hw(2:end) = diff(posData) ./ diff(timeData);
+      vel_hw(1) = vel_hw(2); 
+      
+      % NEW: Gaussian Smoothing Filter (Window size 15 - adjust higher for more smoothing)
+      vel_hw = smoothdata(vel_hw, 'gaussian', 15); 
+  end
+  if has_tf && length(t_th) > 1
+      vel_th = zeros(size(y_th_abs));
+      vel_th(2:end) = diff(y_th_abs) ./ diff(t_th);
+      vel_th(1) = vel_th(2);
+      plot(t_th, vel_th, 'b--', 'LineWidth', 1.5, 'DisplayName', 'Theory Vel');
+  end
+  plot(timeData, vel_hw, 'm-', 'LineWidth', 1.5, 'DisplayName', 'Hardware Vel');
+  title('Diagnostic: Joint Velocity (V/s)');
+  ylabel('Velocity (V/s)');
+  yline(0,'k-','LineWidth',1); 
+  legend('Location', 'northeast');
+  hold off;
+
+
+  % --- UPDATED PLOT 3: THE 3-LINE VOLTAGE COMPARISON ---
+  subplot(3,1,3); 
+  hold on; grid on;
+  
+  % 1. Reconstruct the "Real" Unconstrained Hardware Output locally
+  err_hw = TARGET_VOLTAGE - posData;
+  deriv_hw = zeros(size(err_hw));
+  if length(timeData) > 1
+      deriv_hw(2:end) = diff(err_hw) ./ diff(timeData);
+  end
+  int_hw = cumtrapz(timeData, err_hw); % Approximate integral
+  
+  % Calculate what the PID wanted to do in the 3.3V domain
+  unconstrained_v33 = (Kp*err_hw + Ki*int_hw + Kd*deriv_hw);
+  
+  % Map to 15V Motor Domain
+  unconstrained_v15 = unconstrained_v33 * (15.0 / 3.3);
+  
+  % Add Stiction Feedforward (25.3 PWM converted to 15V scale = 1.488V)
+  unconstrained_v15 = unconstrained_v15 + (sign(err_hw) * (25.3 * 15.0 / 255.0)); 
+  
+  % Apply the Deadband (matches ESP32 logic)
+  unconstrained_v15(abs(err_hw) < 0.015) = 0;
+  
+  % FIX: Match the ESP32 inversion for the wrist plot
+  if strcmpi(TARGET_JOINT, 'wrist')
+      unconstrained_v15 = -unconstrained_v15;
+  end
+
+  % Plot A: Real Unconstrained Hardware Voltage
+  plot(timeData, unconstrained_v15, 'Color', [0 0.8 0 0.3], 'LineWidth', 1.5, 'DisplayName', 'HW (Unconstrained V)');
+  
+  % Plot B: Theoretical Voltage (scaled from 3.3 mapping to 15 limit)
+  if has_tf
+      plot(t_th, u_th * (15.0 / 3.3), 'b--', 'LineWidth', 2, 'DisplayName', 'Theory V');
+  end
+  
+  % Plot C: Cutted Hardware Voltage (The exact signal dispatched proportionally)
+  effort_v15 = effortData * (15.0 / 255.0);
+  plot(timeData, effort_v15, 'g-', 'LineWidth', 1.5, 'DisplayName', 'HW (Cutted V)');
+  
+  title('Diagnostic: Control Effort (Motor Voltage)');
+  xlabel('Time (s)'); ylabel('Motor Voltage (-15V to 15V)');
+  
+  % Replicate new Proportional Limit Calculation locally to show the real boundary clip
+  step_size = abs(TARGET_VOLTAGE - initial_abs_volts); 
+  dynamic_pwm_limit = max((step_size / 3.3) * 255.0, 30.0);
+  dynamic_limit_v = dynamic_pwm_limit * (15.0 / 255.0);
+  
+  % Dynamically expand Y-axis
+  max_y = max([16, max(abs(unconstrained_v15))*1.1]);
+  if has_tf
+      max_y = max([max_y, max(abs(u_th * (15.0 / 3.3)))*1.1]);
+  end
+  ylim([-max_y max_y]); 
+  
+  yline(0,'k-','LineWidth',1);
+  yline(dynamic_limit_v, 'r--', 'LineWidth', 1, 'DisplayName', 'Dynamic Max');
+  yline(-dynamic_limit_v, 'r--', 'LineWidth', 1);
+  legend('Location', 'northeast');
+  hold off;
+
+  % --- EXPORT CLOSED-LOOP DATA FOR SYSTEM ID ---
+  disp('Packaging closed-loop data...');
+  dt_avg = mean(diff(timeData));
+  u_target = TARGET_RADIANS * ones(size(timeData(:))); 
+  y_pos = posData(:);
+  Data_CL = iddata(y_pos, u_target, dt_avg);
+  Data_CL.InputName  = 'Reference Target'; 
+  Data_CL.InputUnit  = 'V';
+  Data_CL.OutputName = 'Joint Voltage';  
+  Data_CL.OutputUnit = 'V';
+  % Auto-generate variable name based on target radians (replace dots with underscores)
+  target_str = strrep(num2str(TARGET_VOLTAGE), '.', '_');
+  save_name = sprintf('Data_CL_ABS_%s', target_str);
+  % Push to workspace explicitly
+  assignin('base', save_name, Data_CL); 
+  disp('--- SUCCESS ---');
+  fprintf('Closed-loop data saved to workspace as "%s".\n', save_name);
+% --- PERFORMANCE METRICS EXPORT ---
+  % Run this at the end of closed-loop to print a text summary
+  disp(' ');
+  disp('====================================');
+  disp('     TERGANE DIAGNOSTIC SUMMARY     ');
+  disp('====================================');
+  fprintf('Joint Tested    : %s\n', upper(TARGET_JOINT));
+  
+  % --- NEW: Print the Plant Model (TF) ---
+  if has_tf
+      fprintf('Plant Model (TF): %s\n', TF_NAME);
+  else
+      fprintf('Plant Model (TF): NONE LOADED\n');
+  end
+  
+  fprintf('Target Voltage  : %.3f V\n', TARGET_VOLTAGE);
+  fprintf('PID Gains       : Kp=%.3f | Ki=%.3f | Kd=%.3f\n', Kp, Ki, Kd);
+  fprintf('Final Voltage   : %.3f V\n', posData(end));
+  
+  steady_err = TARGET_VOLTAGE - posData(end);
+  fprintf('Steady Error    : %.4f V\n', steady_err);
+  
+  max_overshoot = max(0, max(posData) - TARGET_VOLTAGE);
+  fprintf('Max Overshoot   : %.4f V\n', max_overshoot);
+  
+  fprintf('Peak Voltage Effort : %.2f V\n', max(abs(effortData)) * (15.0 / 255.0));
+  
+  % Calculate average output voltage over the last 0.5 seconds to find holding stiction
+  samples_to_average = min(length(effortData), floor(0.5 / dt_avg));
+  steady_volts = mean(effortData(end-samples_to_average:end)) * (15.0 / 255.0);
+  fprintf('Steady State Effort : %.2f V (Holding effort)\n', steady_volts);
+  
+  fprintf('CRC Failures    : %d\n', crcFails);
+  disp('====================================');
+  disp(' ');
